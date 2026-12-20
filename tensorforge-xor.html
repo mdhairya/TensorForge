@@ -1,0 +1,1504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TensorForge — Learning XOR</title>
+
+<style>
+    :root {
+        color-scheme: dark;
+        --emerald: #34f5a5;
+        --background: #030a08;
+        --muted: #729b89;
+    }
+
+    * {
+        box-sizing: border-box;
+    }
+
+    body {
+        margin: 0;
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        padding: 20px;
+        background: radial-gradient(
+            ellipse at top,
+            #102c21,
+            #030806 65%
+        );
+        font-family: system-ui, -apple-system, sans-serif;
+        color: #e5fff0;
+    }
+
+    canvas {
+        display: block;
+        width: min(100%, 430px, 43vh);
+        height: auto;
+        aspect-ratio: 9 / 16;
+        border: 1px solid #24503b;
+        border-radius: 14px;
+        box-shadow: 0 0 70px #00ff8810,
+                    0 20px 80px #0009;
+    }
+
+    .controls {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+    }
+
+    button {
+        padding: 11px 17px;
+        border: 1px solid #285440;
+        border-radius: 8px;
+        background: #10231a;
+        color: #c8ffe2;
+        font: 600 12px system-ui, sans-serif;
+        cursor: pointer;
+        transition: 0.2s;
+    }
+
+    button:hover {
+        background: #1b3c2b;
+        border-color: #34f5a5;
+    }
+
+    button:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+    }
+
+    #record {
+        background: #34f5a5;
+        color: #03140b;
+        border-color: #34f5a5;
+    }
+
+    #record.recording {
+        background: #ff5577;
+        border-color: #ff5577;
+        color: white;
+    }
+
+    #status {
+        max-width: 460px;
+        min-height: 20px;
+        text-align: center;
+        font-size: 11px;
+        line-height: 1.5;
+        color: var(--muted);
+    }
+</style>
+</head>
+
+<body>
+
+<canvas id="canvas" width="1080" height="1920"></canvas>
+
+<div class="controls">
+    <button id="restart">↻ Restart</button>
+    <button id="pause">Ⅱ Pause</button>
+    <button id="record">● Record video</button>
+</div>
+
+<div id="status">
+    1080 × 1920 · 9:16 · 30 FPS export
+</div>
+
+<script>
+"use strict";
+
+/*
+    TENSORFORGE — XOR VISUALIZATION
+
+    Independent JavaScript simulation inspired by:
+    github.com/mdhairya/TensorForge
+
+    This does NOT execute or reproduce the repository's Python engine.
+
+    Architecture: 2 → 4 → 1
+    Activation: tanh, including the output layer
+    Objective: batch mean squared error
+    Optimizer: full-batch gradient descent
+    Targets: XOR encoded as -1 and +1
+
+    Training duration: 15 seconds of active animation
+    Recording duration: approximately 18 seconds,
+    including a 3-second final hold.
+
+    MediaRecorder uses MP4 only if supported by the browser.
+    Otherwise, it exports WebM without changing its extension.
+*/
+
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+
+const W = canvas.width;
+const H = canvas.height;
+
+const restartButton = document.getElementById("restart");
+const pauseButton = document.getElementById("pause");
+const recordButton = document.getElementById("record");
+const status = document.getElementById("status");
+
+const C = {
+    bg: "#030b08",
+    panel: "#081711",
+    border: "#1a3b2b",
+    green: "#39f5a5",
+    white: "#e7fff1",
+    muted: "#769b89",
+    dim: "#355b48",
+    violet: "#b49aff",
+    dark: "#06100c"
+};
+
+const SEED = 42;
+const EPOCHS = 3000;
+const LR = 0.12;
+const TRAIN_MS = 15000;
+const HOLD_MS = 3000;
+
+const DATA = [
+    { x: [0, 0], y: -1 },
+    { x: [0, 1], y:  1 },
+    { x: [1, 0], y:  1 },
+    { x: [1, 1], y: -1 }
+];
+
+let model;
+let epoch = 0;
+let loss = 0;
+let history = [];
+let initialLoss = 0;
+let elapsed = 0;
+let paused = false;
+let lastFrame = performance.now();
+let recorder = null;
+let recording = false;
+let recordingStream = null;
+let recordingChunks = [];
+
+/* ─────────────────────────────────────────
+   DETERMINISTIC RANDOM NUMBER GENERATOR
+───────────────────────────────────────── */
+
+function seededRandom(seed) {
+    let state = seed >>> 0;
+
+    return function () {
+        state = (state + 0x6D2B79F5) >>> 0;
+
+        let t = state;
+
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+/* ─────────────────────────────────────────
+   ACTUAL NEURAL NETWORK
+───────────────────────────────────────── */
+
+function createModel() {
+    const random = seededRandom(SEED);
+
+    function weight(scale = 1) {
+        return (random() * 2 - 1) * scale;
+    }
+
+    return {
+        w1: Array.from(
+            { length: 4 },
+            () => [weight(1.4), weight(1.4)]
+        ),
+
+        b1: Array.from(
+            { length: 4 },
+            () => weight(0.5)
+        ),
+
+        w2: Array.from(
+            { length: 4 },
+            () => weight(1.0)
+        ),
+
+        b2: weight(0.2)
+    };
+}
+
+function forward(x1, x2) {
+    // Map binary inputs from [0, 1] to [-1, +1].
+    const x = [x1 * 2 - 1, x2 * 2 - 1];
+
+    const h = model.w1.map((w, j) =>
+        Math.tanh(
+            w[0] * x[0] +
+            w[1] * x[1] +
+            model.b1[j]
+        )
+    );
+
+    let z = model.b2;
+
+    for (let j = 0; j < 4; j++) {
+        z += model.w2[j] * h[j];
+    }
+
+    return {
+        x,
+        h,
+        y: Math.tanh(z)
+    };
+}
+
+function evaluateLoss() {
+    let sum = 0;
+
+    for (const sample of DATA) {
+        const error = forward(...sample.x).y - sample.y;
+        sum += error * error;
+    }
+
+    return sum / DATA.length;
+}
+
+function trainEpoch() {
+    const dw1 = Array.from({ length: 4 }, () => [0, 0]);
+    const db1 = [0, 0, 0, 0];
+    const dw2 = [0, 0, 0, 0];
+
+    let db2 = 0;
+
+    // Accumulate gradients across all four XOR samples.
+    // No parameters are updated until the batch is complete.
+
+    for (const sample of DATA) {
+        const { x, h, y } = forward(...sample.x);
+
+        // d(MSE)/d(output preactivation)
+        const delta2 =
+            (2 / DATA.length) *
+            (y - sample.y) *
+            (1 - y * y);
+
+        db2 += delta2;
+
+        for (let j = 0; j < 4; j++) {
+            dw2[j] += delta2 * h[j];
+
+            // Backpropagation through hidden tanh units.
+            const delta1 =
+                delta2 *
+                model.w2[j] *
+                (1 - h[j] * h[j]);
+
+            db1[j] += delta1;
+
+            dw1[j][0] += delta1 * x[0];
+            dw1[j][1] += delta1 * x[1];
+        }
+    }
+
+    // Full-batch gradient descent.
+    for (let j = 0; j < 4; j++) {
+        model.w1[j][0] -= LR * dw1[j][0];
+        model.w1[j][1] -= LR * dw1[j][1];
+
+        model.b1[j] -= LR * db1[j];
+        model.w2[j] -= LR * dw2[j];
+    }
+
+    model.b2 -= LR * db2;
+
+    epoch++;
+    loss = evaluateLoss();
+
+    history.push({
+        epoch,
+        loss
+    });
+}
+
+function accuracy() {
+    let correct = 0;
+
+    for (const sample of DATA) {
+        const prediction =
+            forward(...sample.x).y >= 0 ? 1 : -1;
+
+        if (prediction === sample.y) correct++;
+    }
+
+    return correct / DATA.length;
+}
+
+function reset() {
+    model = createModel();
+
+    epoch = 0;
+    elapsed = 0;
+    paused = false;
+
+    loss = evaluateLoss();
+    initialLoss = loss;
+
+    history = [{ epoch: 0, loss }];
+
+    lastFrame = performance.now();
+
+    pauseButton.textContent = "Ⅱ Pause";
+}
+
+/* ─────────────────────────────────────────
+   CANVAS DRAWING UTILITIES
+───────────────────────────────────────── */
+
+function text(
+    value,
+    x,
+    y,
+    size = 28,
+    color = C.white,
+    weight = 500,
+    align = "left",
+    mono = false
+) {
+    ctx.save();
+
+    ctx.font = `${weight} ${size}px ${
+        mono
+            ? '"Courier New", monospace'
+            : 'Arial, Helvetica, sans-serif'
+    }`;
+
+    ctx.textAlign = align;
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = color;
+    ctx.fillText(value, x, y);
+
+    ctx.restore();
+}
+
+function line(x1, y1, x2, y2, color, width = 1) {
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+}
+
+function roundedRect(x, y, w, h, r, fill, stroke) {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+
+    if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+    }
+
+    if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+    }
+}
+
+function circle(x, y, r, fill, stroke, width = 2) {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+
+    if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+    }
+
+    if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = width;
+        ctx.stroke();
+    }
+}
+
+function panel(x, y, w, h) {
+    roundedRect(x, y, w, h, 25, C.panel, C.border);
+}
+
+function sectionLabel(number, title, x, y) {
+    text(number, x, y, 24, C.green, 700, "left", true);
+    text(title, x + 60, y, 28, C.white, 700);
+}
+
+function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+}
+
+function lerp(a, b, t) {
+    return a + (b - a) * t;
+}
+
+/* ─────────────────────────────────────────
+   BACKGROUND AND TITLE
+───────────────────────────────────────── */
+
+function drawBackground() {
+    ctx.fillStyle = C.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    const glow = ctx.createRadialGradient(
+        540, 300, 10,
+        540, 300, 1000
+    );
+
+    glow.addColorStop(0, "#123c2955");
+    glow.addColorStop(1, "#030b0800");
+
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, H);
+
+    for (let x = 0; x < W; x += 54) {
+        line(x, 0, x, H, "#ffffff04");
+    }
+
+    for (let y = 0; y < H; y += 54) {
+        line(0, y, W, y, "#ffffff04");
+    }
+
+    const accent = ctx.createLinearGradient(0, 0, W, 0);
+
+    accent.addColorStop(0, "#34f5a500");
+    accent.addColorStop(0.5, C.green);
+    accent.addColorStop(1, "#34f5a500");
+
+    ctx.fillStyle = accent;
+    ctx.fillRect(0, 0, W, 5);
+}
+
+function drawHeader() {
+    const complete = epoch >= EPOCHS;
+
+    roundedRect(
+        70, 126, 310, 48, 24,
+        "#0c2b1c", "#235a3e"
+    );
+
+    circle(94, 150, 6, C.green);
+
+    text(
+        "TENSORFORGE / LAB",
+        114, 158, 21,
+        C.green, 700, "left", true
+    );
+
+    text(
+        "01 / XOR",
+        1010, 158, 23,
+        C.muted, 600, "right", true
+    );
+
+    text("WATCH A NETWORK", 70, 253, 47, C.white, 800);
+
+    ctx.save();
+    ctx.shadowColor = "#34f5a544";
+    ctx.shadowBlur = 35;
+
+    text("LEARN XOR.", 65, 363, 112, C.green, 900);
+
+    ctx.restore();
+
+    text(
+        "Four points. Six hidden/input units. One output.",
+        73, 418, 27, C.muted, 500
+    );
+
+    roundedRect(
+        70, 454, 940, 8, 4,
+        "#153426"
+    );
+
+    const progress = epoch / EPOCHS;
+
+    if (progress > 0) {
+        roundedRect(
+            70, 454, 940 * progress, 8, 4,
+            C.green
+        );
+    }
+
+    text(
+        complete ? "TRAINING COMPLETE" :
+        paused ? "TRAINING PAUSED" :
+        "GRADIENT DESCENT IN PROGRESS",
+        70, 501, 21,
+        C.green, 700, "left", true
+    );
+
+    text(
+        `${Math.round(progress * 100)}%`,
+        1010, 501, 24,
+        C.green, 700, "right", true
+    );
+}
+
+/* ─────────────────────────────────────────
+   LIVE DECISION SURFACE
+───────────────────────────────────────── */
+
+const surfaceCanvas = document.createElement("canvas");
+surfaceCanvas.width = 150;
+surfaceCanvas.height = 150;
+
+const surfaceCtx = surfaceCanvas.getContext("2d");
+const surfaceImage = surfaceCtx.createImageData(150, 150);
+
+const DOMAIN_MIN = -0.35;
+const DOMAIN_MAX = 1.35;
+const DOMAIN_SIZE = DOMAIN_MAX - DOMAIN_MIN;
+
+function updateSurface() {
+    const resolution = surfaceCanvas.width;
+    const pixels = surfaceImage.data;
+
+    for (let py = 0; py < resolution; py++) {
+        for (let px = 0; px < resolution; px++) {
+            const x = DOMAIN_MIN +
+                (px / (resolution - 1)) * DOMAIN_SIZE;
+
+            const y = DOMAIN_MAX -
+                (py / (resolution - 1)) * DOMAIN_SIZE;
+
+            const prediction = forward(x, y).y;
+
+            const strength = Math.pow(
+                Math.abs(prediction), 0.75
+            );
+
+            const neutral = [9, 23, 19];
+
+            const target = prediction >= 0
+                ? [25, 184, 112]
+                : [103, 70, 166];
+
+            const index = (py * resolution + px) * 4;
+
+            pixels[index] = lerp(
+                neutral[0], target[0], strength
+            );
+
+            pixels[index + 1] = lerp(
+                neutral[1], target[1], strength
+            );
+
+            pixels[index + 2] = lerp(
+                neutral[2], target[2], strength
+            );
+
+            pixels[index + 3] = 255;
+        }
+    }
+
+    surfaceCtx.putImageData(surfaceImage, 0, 0);
+}
+
+function drawDecisionSurface() {
+    panel(70, 532, 940, 636);
+
+    sectionLabel("01", "DECISION SURFACE", 104, 580);
+
+    text(
+        "f(x₁, x₂)",
+        974, 580, 24,
+        C.muted, 600, "right", true
+    );
+
+    const gx = 145;
+    const gy = 612;
+    const size = 470;
+
+    function mapX(x) {
+        return gx +
+            ((x - DOMAIN_MIN) / DOMAIN_SIZE) * size;
+    }
+
+    function mapY(y) {
+        return gy +
+            ((DOMAIN_MAX - y) / DOMAIN_SIZE) * size;
+    }
+
+    updateSurface();
+
+    ctx.save();
+
+    ctx.beginPath();
+    ctx.roundRect(gx, gy, size, size, 15);
+    ctx.clip();
+
+    ctx.imageSmoothingEnabled = true;
+
+    ctx.drawImage(
+        surfaceCanvas,
+        gx, gy, size, size
+    );
+
+    // Coordinate grid.
+    for (let value = -0.25; value <= 1.26; value += 0.25) {
+        line(
+            mapX(value), gy,
+            mapX(value), gy + size,
+            "#ffffff15"
+        );
+
+        line(
+            gx, mapY(value),
+            gx + size, mapY(value),
+            "#ffffff15"
+        );
+    }
+
+    // Extract the actual f(x,y)=0 decision boundary.
+    // Marching squares with center-value resolution
+    // for ambiguous four-intersection cells.
+
+    const n = 42;
+    const step = DOMAIN_SIZE / n;
+
+    const grid = Array.from(
+        { length: n + 1 },
+        (_, j) => Array.from(
+            { length: n + 1 },
+            (_, i) => forward(
+                DOMAIN_MIN + i * step,
+                DOMAIN_MIN + j * step
+            ).y
+        )
+    );
+
+    ctx.beginPath();
+
+    for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+            const x = DOMAIN_MIN + i * step;
+            const y = DOMAIN_MIN + j * step;
+
+            const corners = [
+                [x, y, grid[j][i]],
+                [x + step, y, grid[j][i + 1]],
+                [x + step, y + step, grid[j + 1][i + 1]],
+                [x, y + step, grid[j + 1][i]]
+            ];
+
+            const crossings = [];
+
+            for (let edge = 0; edge < 4; edge++) {
+                const a = corners[edge];
+                const b = corners[(edge + 1) % 4];
+
+                if ((a[2] >= 0) !== (b[2] >= 0)) {
+                    const t = a[2] / (a[2] - b[2]);
+
+                    crossings.push({
+                        edge,
+                        x: mapX(lerp(a[0], b[0], t)),
+                        y: mapY(lerp(a[1], b[1], t))
+                    });
+                }
+            }
+
+            function segment(a, b) {
+                ctx.moveTo(a.x, a.y);
+                ctx.lineTo(b.x, b.y);
+            }
+
+            if (crossings.length === 2) {
+                segment(crossings[0], crossings[1]);
+            } else if (crossings.length === 4) {
+                const center = forward(
+                    x + step / 2,
+                    y + step / 2
+                ).y;
+
+                if ((center >= 0) === (corners[0][2] >= 0)) {
+                    segment(crossings[0], crossings[1]);
+                    segment(crossings[2], crossings[3]);
+                } else {
+                    segment(crossings[0], crossings[3]);
+                    segment(crossings[1], crossings[2]);
+                }
+            }
+        }
+    }
+
+    ctx.strokeStyle = "#effff1";
+    ctx.lineWidth = 3;
+    ctx.shadowColor = C.green;
+    ctx.shadowBlur = 12;
+    ctx.stroke();
+
+    ctx.restore();
+
+    roundedRect(
+        gx, gy, size, size, 15,
+        null, "#ffffff30"
+    );
+
+    // Ground-truth XOR samples.
+    for (const sample of DATA) {
+        const x = mapX(sample.x[0]);
+        const y = mapY(sample.x[1]);
+
+        const color = sample.y === 1
+            ? C.green
+            : C.violet;
+
+        const prediction = forward(...sample.x).y;
+
+        const correct =
+            (prediction >= 0 ? 1 : -1) === sample.y;
+
+        ctx.save();
+
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 20;
+
+        circle(x, y, 20, "#07130e", color, 4);
+
+        ctx.restore();
+
+        circle(x, y, 8, color);
+
+        if (correct) {
+            circle(x, y, 28, null, "#ffffff75", 2);
+        }
+    }
+
+    for (const tick of [0, 1]) {
+        text(
+            String(tick),
+            mapX(tick), gy + size + 32,
+            22, C.muted, 600, "center", true
+        );
+
+        text(
+            String(tick),
+            gx - 22, mapY(tick) + 7,
+            22, C.muted, 600, "right", true
+        );
+    }
+
+    text(
+        "x₁", gx + size / 2, 1140,
+        24, C.muted, 600, "center"
+    );
+
+    text("x₂", 108, 630, 24, C.muted, 600);
+
+    // Prediction readout.
+    const sx = 655;
+
+    text("XOR TARGETS", sx, 650, 23, C.muted, 700);
+
+    circle(sx + 9, 689, 9, C.green);
+    text("1 / TRUE", sx + 30, 697, 25, C.green, 700);
+
+    circle(sx + 9, 733, 9, C.violet);
+    text("0 / FALSE", sx + 30, 741, 25, C.violet, 700);
+
+    line(sx, 770, 970, 770, C.border, 2);
+
+    text("INPUT", sx, 810, 20, C.muted, 700);
+    text("OUTPUT", 970, 810, 20, C.muted, 700, "right");
+
+    DATA.forEach((sample, i) => {
+        const raw = forward(...sample.x).y;
+
+        // Convert tanh output to a [0,1] score.
+        // This is not a calibrated probability.
+        const score = (raw + 1) / 2;
+
+        const correct =
+            (raw >= 0 ? 1 : -1) === sample.y;
+
+        const y = 850 + i * 54;
+
+        text(
+            `[${sample.x.join(", ")}]`,
+            sx, y, 26,
+            C.white, 600, "left", true
+        );
+
+        text(
+            score.toFixed(3),
+            970, y, 27,
+            correct ? C.green : C.violet,
+            700, "right", true
+        );
+
+        roundedRect(
+            sx, y + 12, 315, 5, 2.5,
+            "#173326"
+        );
+
+        if (score > 0) {
+            roundedRect(
+                sx, y + 12, 315 * score, 5, 2.5,
+                sample.y === 1 ? C.green : C.violet
+            );
+        }
+    });
+
+    text(
+        "White line: output = 0",
+        sx, 1107, 21, C.muted, 500
+    );
+
+    text(
+        "Scores scaled to [0, 1]",
+        sx, 1135, 19, C.dim, 500
+    );
+}
+
+/* ─────────────────────────────────────────
+   NETWORK ARCHITECTURE
+───────────────────────────────────────── */
+
+function drawConnection(a, b, weight, phase) {
+    const strength = clamp(Math.abs(weight) / 2.5, 0, 1);
+
+    const color = weight >= 0
+        ? `rgba(57,245,165,${0.18 + strength * 0.65})`
+        : `rgba(180,154,255,${0.18 + strength * 0.65})`;
+
+    line(
+        a.x, a.y, b.x, b.y,
+        color,
+        1.5 + strength * 7
+    );
+
+    // Decorative signal pulse, not a separate computation.
+    if (!paused && epoch < EPOCHS) {
+        const t = ((elapsed / 900 + phase) % 1);
+
+        const px = lerp(a.x, b.x, t);
+        const py = lerp(a.y, b.y, t);
+
+        ctx.save();
+
+        ctx.shadowColor =
+            weight >= 0 ? C.green : C.violet;
+
+        ctx.shadowBlur = 12;
+
+        circle(
+            px, py, 3 + strength * 3,
+            weight >= 0 ? C.green : C.violet
+        );
+
+        ctx.restore();
+    }
+}
+
+function drawNeuron(node, activation, label) {
+    const magnitude = Math.abs(activation);
+
+    const color = activation >= 0
+        ? C.green
+        : C.violet;
+
+    ctx.save();
+
+    ctx.shadowColor = color;
+    ctx.shadowBlur = magnitude * 23;
+
+    circle(
+        node.x, node.y, 29,
+        "#0a2016", color, 2.5
+    );
+
+    ctx.restore();
+
+    circle(
+        node.x, node.y,
+        5 + magnitude * 16,
+        color
+    );
+
+    if (label) {
+        text(
+            label,
+            node.x, node.y + 50,
+            19, C.muted, 600, "center", true
+        );
+    }
+}
+
+function drawNetwork() {
+    panel(70, 1190, 940, 322);
+
+    sectionLabel("02", "NEURAL ARCHITECTURE", 104, 1236);
+
+    text(
+        "2 → 4 → 1",
+        974, 1236, 25,
+        C.green, 700, "right", true
+    );
+
+    const sampleIndex =
+        Math.floor(Math.min(elapsed, TRAIN_MS) / 1000) % 4;
+
+    const sample = DATA[sampleIndex];
+    const result = forward(...sample.x);
+
+    const input = [
+        { x: 240, y: 1332 },
+        { x: 240, y: 1422 }
+    ];
+
+    const hidden = [
+        { x: 435, y: 1318 },
+        { x: 555, y: 1318 },
+        { x: 435, y: 1428 },
+        { x: 555, y: 1428 }
+    ];
+
+    const output = { x: 815, y: 1373 };
+
+    // All eight input-to-hidden weights.
+    for (let i = 0; i < 2; i++) {
+        for (let j = 0; j < 4; j++) {
+            drawConnection(
+                input[i],
+                hidden[j],
+                model.w1[j][i],
+                i * 0.19 + j * 0.13
+            );
+        }
+    }
+
+    // All four hidden-to-output weights.
+    for (let j = 0; j < 4; j++) {
+        drawConnection(
+            hidden[j],
+            output,
+            model.w2[j],
+            j * 0.23
+        );
+    }
+
+    input.forEach((node, i) => {
+        drawNeuron(node, result.x[i], `x${i + 1}`);
+    });
+
+    hidden.forEach((node, i) => {
+        drawNeuron(node, result.h[i], `h${i + 1}`);
+    });
+
+    drawNeuron(output, result.y, "ŷ");
+
+    text(
+        `INPUT [${sample.x.join(", ")}]`,
+        104, 1490, 20,
+        C.muted, 600, "left", true
+    );
+
+    text(
+        "tanh · 17 trainable parameters",
+        974, 1490, 20,
+        C.muted, 600, "right"
+    );
+}
+
+/* ─────────────────────────────────────────
+   LOSS GRAPH AND LIVE METRICS
+───────────────────────────────────────── */
+
+function drawLossGraph() {
+    panel(70, 1534, 940, 220);
+
+    sectionLabel("03", "LOSS / MSE", 104, 1577);
+
+    const gx = 160;
+    const gy = 1605;
+    const gw = 445;
+    const gh = 105;
+
+    // Fixed logarithmic scale.
+    const maxLoss = Math.max(2, initialLoss * 1.1);
+    const minLoss = 0.00001;
+
+    const logMax = Math.log10(maxLoss);
+    const logMin = Math.log10(minLoss);
+
+    function mapX(e) {
+        return gx + (e / EPOCHS) * gw;
+    }
+
+    function mapY(l) {
+        const value = Math.log10(
+            clamp(l, minLoss, maxLoss)
+        );
+
+        return gy + (
+            (logMax - value) /
+            (logMax - logMin)
+        ) * gh;
+    }
+
+    for (const value of [1, 0.01, 0.0001]) {
+        const y = mapY(value);
+
+        line(gx, y, gx + gw, y, "#ffffff15");
+
+        text(
+            value.toExponential(0),
+            gx - 12, y + 5, 17,
+            C.muted, 500, "right", true
+        );
+    }
+
+    line(gx, gy + gh, gx + gw, gy + gh, C.dim);
+
+    ctx.save();
+
+    ctx.beginPath();
+    ctx.rect(gx, gy, gw, gh);
+    ctx.clip();
+
+    const fill = ctx.createLinearGradient(
+        0, gy, 0, gy + gh
+    );
+
+    fill.addColorStop(0, "#34f5a550");
+    fill.addColorStop(1, "#34f5a500");
+
+    ctx.beginPath();
+    ctx.moveTo(gx, gy + gh);
+
+    for (const point of history) {
+        ctx.lineTo(
+            mapX(point.epoch),
+            mapY(point.loss)
+        );
+    }
+
+    ctx.lineTo(mapX(epoch), gy + gh);
+    ctx.closePath();
+
+    ctx.fillStyle = fill;
+    ctx.fill();
+
+    ctx.beginPath();
+
+    history.forEach((point, i) => {
+        const x = mapX(point.epoch);
+        const y = mapY(point.loss);
+
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+    });
+
+    ctx.strokeStyle = C.green;
+    ctx.lineWidth = 3.5;
+    ctx.shadowColor = C.green;
+    ctx.shadowBlur = 9;
+    ctx.stroke();
+
+    ctx.restore();
+
+    circle(
+        mapX(epoch),
+        mapY(loss),
+        5, C.green
+    );
+
+    text("0", gx, 1735, 17, C.muted, 500, "center", true);
+
+    text(
+        "3000",
+        gx + gw, 1735, 17,
+        C.muted, 500, "center", true
+    );
+
+    line(645, 1600, 645, 1725, C.border, 2);
+
+    text("EPOCH", 680, 1612, 19, C.muted, 700);
+
+    text(
+        String(epoch).padStart(4, "0"),
+        680, 1660, 48,
+        C.white, 800, "left", true
+    );
+
+    text("CURRENT MSE", 680, 1694, 19, C.muted, 700);
+
+    text(
+        loss.toFixed(6),
+        680, 1734, 34,
+        C.green, 700, "left", true
+    );
+}
+
+/* ─────────────────────────────────────────
+   FOOTER AND FINAL RESULT
+───────────────────────────────────────── */
+
+function drawFooter() {
+    const acc = accuracy();
+    const complete = epoch >= EPOCHS;
+
+    const reduction = initialLoss > 0
+        ? (1 - loss / initialLoss) * 100
+        : 0;
+
+    roundedRect(
+        70, 1772, 940, 62, 15,
+        complete && acc === 1
+            ? "#103b27"
+            : "#0b2016",
+        "#22563b"
+    );
+
+    const label = complete
+        ? acc === 1
+            ? "XOR LEARNED"
+            : "TRAINING FINISHED"
+        : "CLASSIFICATION ACCURACY";
+
+    text(
+        label,
+        96, 1811, 24,
+        C.green, 800
+    );
+
+    text(
+        `${Math.round(acc * 100)}%`,
+        984, 1814, 35,
+        C.green, 800, "right", true
+    );
+
+    text(
+        `Batch GD · η=${LR} · seed=${SEED} · loss ↓ ${reduction.toFixed(1)}%`,
+        540, 1861, 20,
+        C.muted, 600, "center", true
+    );
+
+    text(
+        "github.com/mdhairya/TensorForge",
+        540, 1888, 22,
+        C.white, 600, "center"
+    );
+
+    text(
+        "Independent JavaScript simulation · Not the Python engine",
+        540, 1910, 17,
+        C.muted, 500, "center"
+    );
+}
+
+/* ─────────────────────────────────────────
+   MAIN ANIMATION LOOP
+───────────────────────────────────────── */
+
+function draw() {
+    drawBackground();
+    drawHeader();
+    drawDecisionSurface();
+    drawNetwork();
+    drawLossGraph();
+    drawFooter();
+}
+
+function animate(now) {
+    const delta = Math.max(0, now - lastFrame);
+    lastFrame = now;
+
+    if (!paused) {
+        elapsed += delta;
+
+        // Slow down the early epochs visually so the
+        // initial transformation is easier to observe.
+        const progress = clamp(elapsed / TRAIN_MS, 0, 1);
+
+        const targetEpoch = Math.floor(
+            Math.pow(progress, 2) * EPOCHS
+        );
+
+        while (epoch < targetEpoch) {
+            trainEpoch();
+        }
+    }
+
+    draw();
+
+    if (
+        recording &&
+        elapsed >= TRAIN_MS + HOLD_MS &&
+        recorder &&
+        recorder.state !== "inactive"
+    ) {
+        recorder.stop();
+    }
+
+    requestAnimationFrame(animate);
+}
+
+/* ─────────────────────────────────────────
+   PLAYBACK CONTROLS
+───────────────────────────────────────── */
+
+restartButton.addEventListener("click", () => {
+    if (!recording) reset();
+});
+
+pauseButton.addEventListener("click", () => {
+    if (recording) return;
+
+    paused = !paused;
+
+    pauseButton.textContent = paused
+        ? "▶ Resume"
+        : "Ⅱ Pause";
+});
+
+/* ─────────────────────────────────────────
+   REAL VIDEO RECORDING
+───────────────────────────────────────── */
+
+function supportedMimeTypes() {
+    const candidates = [
+        'video/mp4;codecs=avc1.420034',
+        'video/mp4;codecs=avc1',
+        'video/mp4',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm'
+    ];
+
+    return candidates.filter(type => {
+        try {
+            return MediaRecorder.isTypeSupported(type);
+        } catch {
+            return false;
+        }
+    });
+}
+
+function restoreRecordingUI() {
+    recording = false;
+
+    restartButton.disabled = false;
+    pauseButton.disabled = false;
+
+    recordButton.disabled = false;
+    recordButton.textContent = "● Record video";
+    recordButton.classList.remove("recording");
+
+    if (recordingStream) {
+        recordingStream.getTracks().forEach(track => {
+            track.stop();
+        });
+
+        recordingStream = null;
+    }
+}
+
+function downloadRecording(blob, extension) {
+    const url = URL.createObjectURL(blob);
+
+    const anchor = document.createElement("a");
+
+    anchor.href = url;
+    anchor.download =
+        `TensorForge-XOR-1080x1920.${extension}`;
+
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+recordButton.addEventListener("click", () => {
+    if (recording) {
+        if (recorder && recorder.state !== "inactive") {
+            recorder.stop();
+        }
+
+        return;
+    }
+
+    if (
+        typeof MediaRecorder === "undefined" ||
+        typeof canvas.captureStream !== "function"
+    ) {
+        status.textContent =
+            "Canvas video recording is unavailable in this browser. " +
+            "Try a current desktop Chrome, Edge, Firefox or Safari.";
+
+        return;
+    }
+
+    const candidates = supportedMimeTypes();
+
+    if (!candidates.length) {
+        status.textContent =
+            "No supported MP4 or WebM recording format was found.";
+
+        return;
+    }
+
+    try {
+        recordingStream = canvas.captureStream(30);
+    } catch (error) {
+        status.textContent =
+            "Could not capture the canvas: " + error.message;
+
+        return;
+    }
+
+    recorder = null;
+
+    // Try MP4 first. Fall back to WebM if construction fails.
+    for (const mimeType of candidates) {
+        try {
+            recorder = new MediaRecorder(
+                recordingStream,
+                {
+                    mimeType,
+                    videoBitsPerSecond: 12000000
+                }
+            );
+
+            break;
+        } catch {
+            recorder = null;
+        }
+    }
+
+    if (!recorder) {
+        restoreRecordingUI();
+
+        status.textContent =
+            "The browser could not initialize a video encoder.";
+
+        return;
+    }
+
+    recordingChunks = [];
+
+    recorder.ondataavailable = event => {
+        if (event.data && event.data.size > 0) {
+            recordingChunks.push(event.data);
+        }
+    };
+
+    recorder.onerror = event => {
+        status.textContent =
+            "Recording failed: " +
+            (event.error?.message || "Encoder error");
+
+        restoreRecordingUI();
+    };
+
+    recorder.onstop = () => {
+        // Use the actual reported container format.
+        // Never rename WebM data to an MP4 extension.
+
+        const actualMime =
+            recordingChunks[0]?.type ||
+            recorder.mimeType ||
+            "video/webm";
+
+        const isMP4 = actualMime.includes("mp4");
+        const extension = isMP4 ? "mp4" : "webm";
+
+        const blob = new Blob(
+            recordingChunks,
+            { type: actualMime }
+        );
+
+        restoreRecordingUI();
+
+        if (blob.size === 0) {
+            status.textContent =
+                "No video data was produced. Please try again.";
+
+            return;
+        }
+
+        downloadRecording(blob, extension);
+
+        status.textContent = isMP4
+            ? "MP4 exported · 1080 × 1920 · Ready for editing."
+            : "WebM exported. MP4 encoding was unavailable. " +
+              "Convert to MP4 before uploading if Instagram requires it.";
+    };
+
+    reset();
+    draw();
+
+    try {
+        recorder.start(250);
+    } catch (error) {
+        restoreRecordingUI();
+
+        status.textContent =
+            "Could not start recording: " + error.message;
+
+        return;
+    }
+
+    recording = true;
+
+    restartButton.disabled = true;
+    pauseButton.disabled = true;
+
+    recordButton.textContent = "■ Stop recording";
+    recordButton.classList.add("recording");
+
+    const format = recorder.mimeType.includes("mp4")
+        ? "MP4"
+        : "WebM";
+
+    status.textContent =
+        `Recording ${format} · Approximately 18 seconds · ` +
+        "Keep this tab visible until export completes.";
+});
+
+/* ─────────────────────────────────────────
+   INITIALIZE
+───────────────────────────────────────── */
+
+reset();
+draw();
+requestAnimationFrame(animate);
+
+/*
+    IMPLEMENTATION NOTES
+
+    - All predictions, weights, gradients, losses and accuracy
+      values come from actual numerical training.
+    - No pretrained weights or fabricated loss curves.
+    - Animated connection pulses are decorative.
+    - Output scores are rescaled tanh values, not probabilities.
+    - Training uses a fixed seed, 3000 epochs and learning rate 0.12.
+    - Recording is silent and browser-dependent.
+    - MP4 availability depends on MediaRecorder codec support.
+    - Keep the browser tab active during recording.
+    - This standalone implementation has not been browser-tested
+      here; encoder compatibility and performance may vary.
+    - The repository itself was not inspected. This visualization
+      is independently implemented and uses TensorForge as inspiration.
+*/
+
+</script>
+</body>
+</html>
